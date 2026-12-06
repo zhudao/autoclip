@@ -200,7 +200,7 @@ async def inspect_url(body: InspectUrlBody):
         raise HTTPException(422, message or '无法读取视频信息') from None
     route = planning.preview_route(
         meta.get('duration'),
-        bool(meta.get('has_manual_subtitle')),
+        bool(meta.get('has_manual_subtitle') or meta.get('has_auto_subtitle')),
         meta.get('has_audio'),
         mode,
     )
@@ -1397,6 +1397,16 @@ def export(project_id: str, draft_id: str, body: ExportDraftRequest | None = Non
     )
     if variant:
         template_kwargs = jobs.template_export_kwargs(variant)
+        if draft.html_template is not None:
+            if draft.html_template == 'classic':
+                template_kwargs = {}
+            elif template_kwargs.get('html_template') != draft.html_template:
+                from backend.services.studio.overlay_fill import SAFE_AREAS
+                strategy = variant.get('strategy_id')
+                template_kwargs = {
+                    'html_template': draft.html_template,
+                    'safe_area': strategy if strategy in SAFE_AREAS else 'xiaohongshu',
+                }
         if not _variant_template_supports_aspect(template_kwargs, draft.aspect):
             template_kwargs = {
                 'html_fallback': 'aspect_mismatch',
