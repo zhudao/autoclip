@@ -140,6 +140,10 @@ class LLMProvider(ABC):
         """
         pass
     
+    def close(self) -> None:
+        """Release underlying HTTP connection pools if any (default no-op)."""
+        return None
+
     def _build_full_input(self, prompt: str, input_data: Any = None) -> str:
         """构建完整的输入"""
         if input_data:
@@ -610,7 +614,7 @@ def _ollama_thinking_chat_kwargs(base_url: Optional[str], request: Dict[str, Any
         return request
     raw_model = (request.get("model") or "").strip().lower()
     bare_model = raw_model.rsplit("/", 1)[-1]
-    if not bare_model.startswith(("qwen3", "gemma4")):
+    if not bare_model.startswith(("qwen3", "gemma4", "deepseek-r1", "qwq")):
         return request
     if thinking_param_rejected(base_url, bare_model):
         return request
@@ -799,12 +803,29 @@ class OpenAIProvider(LLMProvider):
                     follow_redirects=False,
                     event_hooks={'request': [apply_headers]},
                 )
+            self._http_client = client_kwargs.get("http_client")
             self.client = openai.OpenAI(**client_kwargs)
         except ImportError:
             raise ImportError("请安装openai: pip install openai")
+
+    def close(self) -> None:
+        """Deterministically close the OpenAI SDK client and its underlying httpx.Client pool."""
+        client = getattr(self, "client", None)
+        if client is not None and callable(getattr(client, "close", None)):
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001
+                pass
+        http_client = getattr(self, "_http_client", None)
+        if http_client is not None and callable(getattr(http_client, "close", None)):
+            try:
+                http_client.close()
+            except Exception:  # noqa: BLE001
+                pass
     
     def call(self, prompt: str, input_data: Any = None, **kwargs) -> LLMResponse:
         """调用OpenAI API"""
+        ephemeral_closables: List[Any] = []
         try:
             model = self.request_model()
             full_input = self._build_full_input(prompt, input_data)
@@ -835,6 +856,7 @@ class OpenAIProvider(LLMProvider):
                     try:
                         import openai
                         direct_http = _openai_http_client(trust_env=False)
+                        ephemeral_closables.append(direct_http)
                         direct_kwargs = {
                             "api_key": self.api_key,
                             "max_retries": 0,
@@ -844,6 +866,7 @@ class OpenAIProvider(LLMProvider):
                         if self.base_url:
                             direct_kwargs["base_url"] = self.base_url
                         direct_client = openai.OpenAI(**direct_kwargs)
+                        ephemeral_closables.append(direct_client)
                         logger.info("系统代理连接失败，尝试直连重试一次 (%s)", sanitize_model(model))
                         response = create_openai_chat(
                             direct_client,
@@ -889,10 +912,27 @@ class OpenAIProvider(LLMProvider):
                     if not consume_chunk_call():
                         raise
                     effective_payload = retry_payload
-                    response = create_openai_chat(
-                        client, effective_payload,
-                        _budget_request_timeout(LLM_READ_TIMEOUT_SEC),
-                        lambda: _budget_request_timeout(LLM_READ_TIMEOUT_SEC))
+                    try:
+                        response = create_openai_chat(
+                            client, effective_payload,
+                            _budget_request_timeout(LLM_READ_TIMEOUT_SEC),
+                            lambda: _budget_request_timeout(LLM_READ_TIMEOUT_SEC))
+                    except Exception as retry_err:
+                        if (
+                            stripped_thinking
+                            and is_local_url(self.base_url)
+                            and getattr(retry_err, "status_code", None) == 400
+                            and effective_payload.get("stream") is True
+                            and consume_chunk_call()
+                        ):
+                            logger.info("本地接口移除思考参数后仍返回 400，改用非流式重试一次 (%s)", sanitize_model(model))
+                            effective_payload = {**effective_payload, "stream": False}
+                            response = create_openai_chat(
+                                client, effective_payload,
+                                _budget_request_timeout(LLM_READ_TIMEOUT_SEC),
+                                lambda: _budget_request_timeout(LLM_READ_TIMEOUT_SEC))
+                        else:
+                            raise
                     if stripped_thinking:
                         record_thinking_param_rejection(self.base_url, model)
             collected = collect_sdk(response)
@@ -948,6 +988,14 @@ class OpenAIProvider(LLMProvider):
             promote_if_budget_spent(e)
             logger.error("OpenAI调用失败: %s", sanitize_exception_text(e))
             raise log_safe_exception(e) from None
+        finally:
+            for closable in reversed(ephemeral_closables):
+                close_fn = getattr(closable, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:  # noqa: BLE001
+                        pass
     
     def test_connection(self) -> bool:
         """测试OpenAI / 兼容接口连接"""

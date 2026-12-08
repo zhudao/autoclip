@@ -1506,6 +1506,9 @@ def _can_fallback_visual_to_subtitle(error, video, plan) -> bool:
     }
     if code in non_fallback_codes or direct_code in non_fallback_codes or upstream_code in non_fallback_codes:
         return False
+    analysis_mode = str(((plan or {}).get('analysis_preferences') or {}).get('analysis_mode') or '').strip().lower()
+    if analysis_mode == 'visual' and (upstream_code == 'provider_model_mismatch' or direct_code == 'invalid_input'):
+        return False
     classified = classify_exception(error)
     if classified.error_type in {
         UpstreamErrorType.INVALID_KEY,
@@ -1735,7 +1738,7 @@ def _caption_mask(project_id, strategy_id, *, requested_language=None):
         return None
     target_audience = (
         requested_language
-        if requested_language in ('zh', 'en', 'ja')
+        if requested_language in ('zh', 'en', 'ja', 'fa')
         else platform_strategy(strategy_id).audience_language
     )
     return list(band) if target_audience == 'en' else None
@@ -1744,7 +1747,7 @@ def _caption_mask(project_id, strategy_id, *, requested_language=None):
 BURNED_LANGUAGE_PROMPT = (
     '这几张图是同一个视频画面的底部区域。判断画面上有没有烧录的对白字幕（随说话变化的字幕条），以及它是哪种语言。'
     '台标、角标、logo、产品名、幻灯片或屏幕上的文字都不算字幕。'
-    '只返回 JSON：{"language":"zh|en|ja|ko|other|none"}（none 表示没有对白字幕）。'
+    '只返回 JSON：{"language":"zh|en|ja|fa|ko|other|none"}（none 表示没有对白字幕）。'
 )
 
 
@@ -1760,7 +1763,7 @@ def _burned_caption_language(video, found, title=''):
         return None
     from backend.services.studio.packaging import source_language
     guess = source_language([title]) if title else None
-    guess = guess if guess in ('zh', 'en', 'ja') else None
+    guess = guess if guess in ('zh', 'en', 'ja', 'fa') else None
     if not intelligence.source_frame_analysis_allowed():
         return guess
     import base64
@@ -1781,7 +1784,7 @@ def _burned_caption_language(video, found, title=''):
             with llm_usage.stage('burned_captions'):
                 answer = intelligence.vision_call([{'type': 'text', 'text': BURNED_LANGUAGE_PROMPT}, *frames], {**effective(), 'quick_screening': True})
         language = str((answer or {}).get('language') or '').lower()
-        return language if language in ('zh', 'en', 'ja', 'ko', 'other', 'none') else guess
+        return language if language in ('zh', 'en', 'ja', 'fa', 'ko', 'other', 'none') else guess
     except Exception as error:  # noqa: BLE001 - fall back to the title's language
         logger.warning('Burned caption language unknown: %s', type(error).__name__)
         return guess
@@ -2352,6 +2355,8 @@ def _fit_platform_limit(project_id, value, strategy):
         if length <= remaining:
             kept.append(scene)
             remaining -= length
+            if remaining <= 0:
+                break
             continue
         target = scene['start'] + remaining
         boundary = [end for end in ends if scene['start'] + 1 < end <= target]
@@ -3753,7 +3758,10 @@ def _produce_selected(project_id, plan, *, restore_source=None):
     subtitle_error = None
     budget_rescue_source = None
     def stage(message):
-        store.change(project_id, lambda data:data['analysis'].update(message=message))
+        try:
+            store.change(project_id, lambda data:data['analysis'].update(message=message))
+        except (OSError, TimeoutError, store.LockTimeout):
+            logger.debug('Skipped manual production stage update for %s', project_id)
     try:
         mark_project(project_id, 'processing', awaiting_confirmation=False, import_staging=False, creative=plan['confirmed_preferences'])
         if restore_source:
@@ -3972,15 +3980,36 @@ def _produce_selected(project_id, plan, *, restore_source=None):
                         prefs_fallback = Preferences.model_validate(
                             plan.get('goal_preferences', {}).get(goal) or {**plan['confirmed_preferences'], 'goal': goal}
                         )
-                        rescued_drafts = [
-                            {
-                                **d,
-                                'language': prefs_fallback.language,
-                                'aspect': prefs_fallback.aspect,
-                                'layout': 'blur' if prefs_fallback.aspect == 'portrait' else 'fit',
-                            }
-                            for d in rescued_drafts
-                        ]
+                        normalized_rescued = []
+                        for d in rescued_drafts:
+                            scenes_valid = []
+                            for sc in (d.get('scenes') or ()):
+                                try:
+                                    scenes_valid.append(Scene(
+                                        id=str(sc.get('id') or uuid.uuid4().hex),
+                                        label=str(sc.get('label') or d.get('title') or '快速保底片段')[:120],
+                                        start=float(sc['start']),
+                                        end=float(sc['end']),
+                                        evidence=str(sc.get('evidence') or '')[:1000],
+                                    ))
+                                except (KeyError, TypeError, ValueError):
+                                    continue
+                            if not scenes_valid:
+                                continue
+                            normalized_rescued.append(Draft(
+                                id=str(d.get('id') or uuid.uuid4().hex),
+                                title=str(d.get('title') or scenes_valid[0].label)[:120],
+                                hook=str(d.get('hook') or '')[:200],
+                                scenes=scenes_valid,
+                                origin=str(d.get('origin') or 'local-budget-rescue'),
+                                fallback_origin=d.get('fallback_origin'),
+                                language=prefs_fallback.language,
+                                aspect=prefs_fallback.aspect,
+                                layout='blur' if prefs_fallback.aspect == 'portrait' else 'fit',
+                                subtitles=bool(d.get('subtitles', True)),
+                            ).model_dump())
+                        rescued_drafts = normalized_rescued
+                    if rescued_drafts:
                         def _store_rescued(data, drafts=rescued_drafts, evs=rescued_events):
                             if evs:
                                 data['events'] = evs

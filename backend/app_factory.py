@@ -117,6 +117,16 @@ def create_app(mode: str = "web") -> FastAPI:
                 logger.info("已将 %s 条项目记录中的旧枚举值改写为当前版本可识别的值", changed)
         except Exception:
             logger.exception("清洗项目枚举旧值失败，列表读取会使用降级值")
+        queue_reconciled = False
+        if mode == "desktop":
+            try:
+                # Read the dead instance's shutdown marker before project recovery
+                # releases it; that marker decides crash continuation vs user quit.
+                from backend.services.studio import import_queue
+                import_queue.reconcile_startup()
+                queue_reconciled = True
+            except Exception:
+                logger.exception("持久批量导入队列恢复失败；队列文件已保留")
         recovered_projects: list[str] = []
         try:
             # 上次进程被结束时还在跑的 Studio 任务不会再继续：标为失败并写明原因（RC156 #13）
@@ -154,6 +164,7 @@ def create_app(mode: str = "web") -> FastAPI:
             import asyncio
             from backend.services.diagnostics import queue, upload
             from backend.services.replay_channels import maintain_twitch
+            from backend.services.studio import import_queue
             try:
                 queue.clean_unclaimed_excerpts()
             except (OSError, ValueError):
@@ -163,6 +174,11 @@ def create_app(mode: str = "web") -> FastAPI:
                 upload.wake()
             app.state.replay_validation = asyncio.create_task(maintain_twitch())
             app.state.obs.start()
+            if queue_reconciled:
+                try:
+                    import_queue.start_background()
+                except Exception:
+                    logger.exception("持久批量导入队列调度启动失败；队列文件已保留")
             if recovered_projects:
                 try:
                     from backend.services.studio.restart_recovery import auto_resume_in_background
@@ -179,17 +195,28 @@ def create_app(mode: str = "web") -> FastAPI:
     @app.on_event("shutdown")
     async def shutdown_event():
         logger.info("正在关闭 AutoClip API 服务...")
-        if mode == "desktop":
-            import asyncio
-            from backend.services import replay_channels
-            app.state.replay_validation.cancel()
-            await asyncio.gather(app.state.replay_validation, return_exceptions=True)
-            for provider in replay_channels.locks:
-                await asyncio.to_thread(replay_channels.stop_attempt, provider)
-            await app.state.obs.stop()
-        from backend.services import child_guard
-        child_guard.kill_all()
-        logger.info("WebSocket 网关服务已禁用")
+        try:
+            if mode == "desktop":
+                import asyncio
+                from backend.services import replay_channels
+                from backend.services.studio import import_queue
+                try:
+                    import_queue.stop_background()
+                except Exception:
+                    logger.warning("停止持久批量导入队列失败", exc_info=True)
+                replay_task = getattr(app.state, "replay_validation", None)
+                if replay_task is not None:
+                    replay_task.cancel()
+                    await asyncio.gather(replay_task, return_exceptions=True)
+                for provider in list(replay_channels.locks):
+                    await asyncio.to_thread(replay_channels.stop_attempt, provider)
+                obs = getattr(app.state, "obs", None)
+                if obs is not None:
+                    await obs.stop()
+        finally:
+            from backend.services import child_guard
+            child_guard.kill_all()
+            logger.info("WebSocket 网关服务已禁用")
     
     # 注册路由
     app.include_router(health_router, prefix="/api/health", tags=["health"])
