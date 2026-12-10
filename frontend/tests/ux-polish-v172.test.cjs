@@ -119,7 +119,7 @@ test('UX-3d/3e/3a/3c: Settings source contracts (cover gap, arch unknown, return
   assert.match(defaultModels, /gap:\s*8.*封面制作方式/, 'cover design mode label has horizontal gap')
 
   const aiSettings = fs.readFileSync(path.join(src, 'features/settings/AIModelSettings.tsx'), 'utf8')
-  assert.match(aiSettings, /const prioritizeCatalog = returnToImport && !hasConfiguredProvider/)
+  assert.match(aiSettings, /const prioritizeCatalog = !hasConfiguredProvider/)
   assert.match(aiSettings, /请先测试并启用一家 AI 服务商，或选择默认分析模型后再继续导入。/)
 })
 
@@ -180,7 +180,7 @@ test('UX-4b: ProviderFields hides dead-end Add Provider hint in home_setup onboa
 })
 
 test('UX-5: selected template card does not apply vertical translateY shift in quick-output.css', () => {
-  const css = fs.readFileSync(path.join(src, 'features/studio/quick-output.css'), 'utf8')
+  const css = fs.readFileSync(path.join(src, 'features/studio/styles/quick-output-style-picker.css'), 'utf8')
   assert.doesNotMatch(css, /\.studio-style-card\.is-selected[^{]*\{[^}]*translateY/, 'selected card must stay aligned on baseline')
 })
 

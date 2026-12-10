@@ -65,14 +65,22 @@ async def _stage_for_gate(
     subtitle_bytes: bytes | None,
     route: str = "studio",
     goal: str | None = "auto",
+    analysis_route: Literal["subtitle", "visual"] | None = None,
 ):
     """Stage the upload outside any project and run the one preflight on it, in the threadpool.
     Any refusal or failure removes the staged file, so a refused import leaves no project, state or file."""
     staged = await stage_upload(video, first_chunk, ext)
-    return await _gate_staged(staged, subtitle_bytes, route, goal)
+    return await _gate_staged(staged, subtitle_bytes, route, goal, analysis_route=analysis_route)
 
 
-async def _gate_staged(staged, subtitle_bytes: bytes | None, route, goal):
+async def _gate_staged(
+    staged,
+    subtitle_bytes: bytes | None,
+    route,
+    goal,
+    *,
+    analysis_route: Literal["subtitle", "visual"] | None = None,
+):
     from backend.api.v1 import transcription_gate
     from backend.services.studio import preflight
 
@@ -81,7 +89,9 @@ async def _gate_staged(staged, subtitle_bytes: bytes | None, route, goal):
         if subtitle is not None:
             subtitle.write_bytes(subtitle_bytes)  # Preflight validates the same bytes later persisted in the project.
         try:
-            await transcription_gate.run(preflight.ResolvedInputs(staged, subtitle, entry=route, goal=goal))
+            await transcription_gate.run(
+                preflight.ResolvedInputs(staged, subtitle, entry=route, goal=goal, route=analysis_route)
+            )
         finally:
             if subtitle is not None:
                 subtitle.unlink(missing_ok=True)
@@ -226,12 +236,19 @@ async def inspect_url(body: InspectUrlBody):
 
 @router.get("/capabilities")
 def capabilities():
+    from backend.core.failure_codes import UserFacingError
     from backend.services.studio.languages import SUPPORTED_LANGUAGES, output_languages_catalog
 
     s = _studio()
+    try:
+        visual_analysis = bool(s.intelligence.ready())
+        visual_model = s.intelligence.visual_config()[2]
+    except (ValueError, UserFacingError):
+        visual_analysis = False
+        visual_model = ""
     return {
-        "visual_analysis": s.intelligence.ready(),
-        "visual_model": s.intelligence.visual_config()[2],
+        "visual_analysis": visual_analysis,
+        "visual_model": visual_model,
         "languages": ["source", *SUPPORTED_LANGUAGES],
         "output_languages": output_languages_catalog(),
     }
@@ -315,6 +332,7 @@ async def import_visual(
     workflow_mode: Literal["clip", "auto_edit"] = Form("clip"),
     motion_skin: Literal["kinetic_frameless", "warm_paper_collage", "swiss_editorial"] = Form("kinetic_frameless"),
     brand_outro_enabled: bool = Form(True),
+    skip_transcription: bool = Form(False),
     subtitle: UploadFile | None = File(None),
     name: str = Form("智能剪辑", max_length=200),
     url: str | None = Form(None),
@@ -373,6 +391,7 @@ async def import_visual(
     from backend.services.studio import readiness
 
     s.call(readiness.ensure_analysis_usable)
+    s.call(readiness.ensure_disk_space_usable)
     if obs_capture_id:
         prefs = _build_import_options(
             source_window_start=source_window_start,
@@ -458,8 +477,16 @@ async def import_visual(
         db.rollback()  # Release the read transaction before BEGIN IMMEDIATE claim.
     if video:
         # 1.5.7: block before creating a project when local Whisper is required but missing.
+        # Visual-first escape hatch (skip_transcription=True) explicitly routes through visual analysis.
         try:
-            staged = await _stage_for_gate(video, first_chunk, ext, subtitle_bytes=subtitle_bytes, goal=goal)
+            staged = await _stage_for_gate(
+                video,
+                first_chunk,
+                ext,
+                subtitle_bytes=subtitle_bytes,
+                goal=goal,
+                analysis_route="visual" if skip_transcription else None,
+            )
         except HTTPException:
             await video.close()
             raise
@@ -473,6 +500,7 @@ async def import_visual(
             aspect=aspect,
             duration=duration,
             instruction=instruction,
+            skip_transcription=skip_transcription,
             platforms=platforms,
             auto_start=auto_start,
             portrait_style=portrait_style,

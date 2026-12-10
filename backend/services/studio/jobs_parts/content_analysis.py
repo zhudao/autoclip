@@ -37,8 +37,8 @@ def run_content(project_id, video, platform_min_sec=None, platform_min_label='',
             from backend.services.studio import store
             analysis = (store.read(project_id) or {}).get('analysis') or {}
             fresh = bool(analysis.get('fresh'))
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.debug('analysis fresh-flag read skipped (%s)', type(exc).__name__)
     kwargs = {
         'project_id': project_id, 'input_video_path': str(video),
         'input_srt_path': str(srt) if srt.exists() else None,
@@ -112,8 +112,8 @@ def run_content(project_id, video, platform_min_sec=None, platform_min_label='',
                         data[section]['clip_engine'] = engine
                         data[section]['fallback_to_v1'] = fb
         store.change(project_id, _note)
-    except Exception:  # noqa: BLE001 - telemetry must not fail the pipeline
-        pass
+    except Exception as exc:  # noqa: BLE001 - telemetry must not fail the pipeline
+        logger.debug('clip engine telemetry note skipped (%s)', type(exc).__name__)
     if not clips:
         raise UserFacingError('没有提取到可用内容片段，请检查语音/字幕，或修改方案为精彩高光', code='timeline_empty')
 
@@ -131,23 +131,30 @@ def _snapshotted_captions(generation) -> bool:
 
 
 def _apply_strategy(draft, strategy_id, *, burned_subtitles=False, layout=None, output_captions=True,
-                    source_lang=None, burned_language=None, framing=None):
+                    source_lang=None, burned_language=None, framing=None, aspect_override=None):
     """Materialize platform packaging defaults without reinterpreting content.
 
     When the source already has subtitles in the picture, do not stack a second track, and
     keep the full frame on vertical outputs so cropping cannot cut the original lines.
     `layout` overrides the strategy default once framing has decided crop vs full frame.
+    When the user explicitly specifies `aspect_override` (`portrait` / `landscape` / `original`),
+    that choice takes precedence over `strategy.aspect` (GitHub #1005).
     """
     from backend.services.platform_strategy import platform_strategy
     strategy = platform_strategy(strategy_id)
     value = dict(draft)
-    layout = layout or (strategy.layout if strategy.layout != 'none' else value.get('layout', 'fit'))
+    explicit_aspect = aspect_override if aspect_override in ('portrait', 'landscape', 'original') else None
+    effective_aspect = explicit_aspect or strategy.aspect
+    if explicit_aspect in ('landscape', 'original') and layout is None:
+        layout = 'fit'
+    else:
+        layout = layout or (strategy.layout if strategy.layout != 'none' else value.get('layout', 'fit'))
     if value.get('caption_mask'):
         burned_subtitles = False  # blurred out: our own captions and framing apply
-    if burned_subtitles and strategy.aspect == 'portrait' and layout == 'crop':
+    if burned_subtitles and effective_aspect == 'portrait' and layout == 'crop':
         layout = 'blur'
     value.update(
-        aspect=strategy.aspect,
+        aspect=effective_aspect,
         layout=layout,
         subtitle_style=strategy.subtitle_style,
         title_style=strategy.title_style,
@@ -202,14 +209,16 @@ def _complete_thought_bounds(project_id, clips, *, refine_indices=None):
     try:
         from backend.services.publish_export import _load_srt_entries
         rows = boundaries.rows_from_entries(_load_srt_entries(project_id))
-    except Exception:  # noqa: BLE001 - no subtitles: keep the pipeline's bounds
+    except Exception as exc:  # noqa: BLE001 - no subtitles: keep the pipeline's bounds
+        logger.debug('boundary subtitle load skipped (%s)', type(exc).__name__)
         return clips
     call = None
     try:
         from backend.utils.llm_client import LLMClient
         if LLMClient().llm_manager.get_current_provider_info().get('available'):
             call = _j.intelligence.text_json
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logger.debug('boundary LLM availability check failed (%s)', type(exc).__name__)
         call = None
     with llm_usage.stage('boundaries'), llm_usage.timed('boundaries'):
         import subprocess
@@ -306,7 +315,8 @@ def _can_fallback_subtitle_to_visual(error: BaseException, plan: dict, video: Pa
         return False
     try:
         return bool(_j.intelligence.ready())
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logger.debug('intelligence readiness probe failed (%s)', type(exc).__name__)
         return False
 
 
@@ -403,6 +413,7 @@ def _drafts_from_content_clips(
             fallback_origin=fallback_origin,
             language=prefs.language, aspect=prefs.aspect, layout='crop' if prefs.aspect == 'portrait' else 'fit',
             subtitles=True,
+            subtitle_mode=prefs.subtitle_mode,
         ).model_dump()
         if include_score:
             row[_j.SCORE_KEY] = _j._score(clip)
@@ -429,9 +440,40 @@ def _can_fallback_visual_to_subtitle(error, video, plan) -> bool:
 
     if isinstance(error, (JobStopped, ProjectDeleted, ServiceRestarted, JobDurationExceeded)):
         return False
-    # Only degrade on visual model / frame / response failures — keep bare ValueError("没有找到可用镜头")
-    # so silent-source / explicit-visual diagnostics stay intact.
-    if not isinstance(error, (VisionRequestError, ModelResponseInvalid, _j.intelligence.FrameExtractError, TimeoutError)):
+    # Degrade on visual model / frame / response / truncation / rate-limit / 400 image-unsupported
+    # failures, while keeping valid empty visual results (`timeline_empty`) and bare
+    # ValueError("没有找到可用镜头") intact so silent-source diagnostics still propagate.
+    import json
+    from backend.pipeline.failures import PipelineFailure
+    _fallback_user_error_codes = {
+        'vision_unsupported',
+        'rate_limited',
+        'model_timeout',
+        'timeout',
+        'upstream_error',
+        'provider_error',
+        'model_unavailable',
+    }
+    direct_err_code = str(getattr(error, 'code', None) or getattr(error, 'error_code', None) or '').strip().lower()
+    is_eligible_user_error = isinstance(error, UserFacingError) and direct_err_code in _fallback_user_error_codes
+    is_json_parse_value_error = isinstance(error, json.JSONDecodeError) or (
+        isinstance(error, ValueError)
+        and any(tok in str(error).lower() for tok in ('json', 'empty', 'response', 'parse'))
+    )
+    if not (
+        isinstance(
+            error,
+            (
+                VisionRequestError,
+                ModelResponseInvalid,
+                _j.intelligence.FrameExtractError,
+                TimeoutError,
+                PipelineFailure,
+            ),
+        )
+        or is_eligible_user_error
+        or is_json_parse_value_error
+    ):
         return False
     direct_code = str(getattr(error, 'code', None) or getattr(error, 'error_code', None) or '').strip().lower()
     upstream_code = str(getattr(error, 'upstream_error_type', None) or '').strip().lower()
@@ -459,14 +501,16 @@ def _can_fallback_visual_to_subtitle(error, video, plan) -> bool:
         return True
     try:
         probed = _j.intelligence._probe(video) or {}
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logger.debug('audio stream probe failed (%s)', type(exc).__name__)
         probed = {}
     if not probed.get('audio'):
         return False
     try:
         asr = readiness.transcription_check() or {}
         return bool(asr.get('ok'))
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logger.debug('transcription readiness check failed (%s)', type(exc).__name__)
         return False
 
 
@@ -562,6 +606,34 @@ def _content_drafts(project_id, plan, video, platforms=()):
                 include_score=True,
             )
             if not drafts:
+                # Wave 2 (99% SR): when usable subtitles exist on disk, salvage deterministic
+                # local_quick_cut drafts before failing with timeline_empty.
+                srt_candidate = Path(video).parent / 'input.srt'
+                if srt_candidate.is_file():
+                    try:
+                        from backend.pipeline import local_fallback_slicer
+                        from backend.utils.text_processor import TextProcessor
+                        rows = TextProcessor.parse_srt(srt_candidate)
+                        if rows:
+                            fallback_clips = local_fallback_slicer.slice_locally(rows, video_path=Path(video))
+                            if fallback_clips:
+                                drafts = _j._drafts_from_content_clips(
+                                    project_id,
+                                    fallback_clips,
+                                    prefs,
+                                    source_duration,
+                                    window=(plan.get('overrides') or {}).get('source_window'),
+                                    origin='auto-content',
+                                    include_score=True,
+                                )
+                                logger.warning(
+                                    'Content drafts empty on %s with usable SRT; salvaged %d local_quick_cut draft(s)',
+                                    project_id,
+                                    len(drafts),
+                                )
+                    except Exception as fb_exc:  # noqa: BLE001
+                        logger.debug('local_quick_cut rescue skipped on %s: %s', project_id, fb_exc)
+            if not drafts:
                 raise UserFacingError('没有提取到可渲染的内容片段，请检查字幕或重新导入', code='timeline_empty')
             return drafts
     if route != 'visual':
@@ -631,6 +703,18 @@ def _content_drafts(project_id, plan, video, platforms=()):
             silent = media_precheck.silent_visual_failure(video, srt_available=(Path(video).parent / 'input.srt').is_file())
             if silent is not None:
                 raise silent from error
+        analysis_mode = str(((plan or {}).get('analysis_preferences') or {}).get('analysis_mode') or '').strip().lower()
+        if analysis_mode == 'visual' and not isinstance(error, (UserFacingError, VisionRequestError)):
+            direct_code = str(getattr(error, 'code', None) or getattr(error, 'error_code', None) or '').strip().lower()
+            upstream_code = str(getattr(error, 'upstream_error_type', None) or '').strip().lower()
+            if (
+                direct_code in ('vision_unsupported', 'invalid_input')
+                or upstream_code in ('vision_unsupported', 'provider_model_mismatch')
+            ):
+                raise UserFacingError(
+                    '当前视觉模型不支持图片输入，请在「设置 → 服务商与模型」更换支持画面理解的多模态模型，或提供字幕后改用字幕分析。',
+                    code='vision_unsupported',
+                ) from error
         raise
     return drafts, [event.model_dump() for event in events], coverage
 
