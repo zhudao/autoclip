@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { t } from '../../i18n'
-import { Btn, Icon, Row, Section, StatusDot } from '../../ui'
+import { Btn, Icon, Row, Section, SkeletonGrid, StatusDot } from '../../ui'
 import api, { speechApi } from '../../services/api'
 import { useModelSettings, type ModelSettingsStore } from './useModelSettings'
 import { connectionReady, mainConnection, failedSelection, visionFollowLacksCapability, VISION_HINT_KEY, type SaveIssue } from './modelSettingsLogic'
@@ -181,7 +181,25 @@ export default function AIModelSettings({ requestedSection, requestedProvider = 
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<CapabilityFilter>('all')
   const [moreOpen, setMoreOpen] = useState(false)
+  const [switchMenuOpen, setSwitchMenuOpen] = useState(false)
+  const switchMenuRef = useRef<HTMLDivElement | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(() => catalogPreset(requestedProvider)?.id || null)
+
+  useEffect(() => {
+    if (!switchMenuOpen) return
+    const onPointer = (event: MouseEvent) => {
+      if (switchMenuRef.current && !switchMenuRef.current.contains(event.target as Node)) setSwitchMenuOpen(false)
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setSwitchMenuOpen(false)
+    }
+    document.addEventListener('mousedown', onPointer)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onPointer)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [switchMenuOpen])
   const selected = catalogPreset(selectedId)
   const customSelected = settings?.connections.find(connection => connection.id === customConnectionId(selectedId))
 
@@ -267,7 +285,20 @@ export default function AIModelSettings({ requestedSection, requestedProvider = 
     }
   }, [selectedId])
 
-  if (!settings) return <Section title={t('settings.providers.title')}><p className="ac-note">{m.error || t('加载中…')}</p>{m.error && <Btn onClick={() => void m.load()}>{t('重试')}</Btn>}</Section>
+  if (!settings) {
+    return (
+      <Section title={t('settings.providers.title')}>
+        {m.error ? (
+          <>
+            <p className="ac-note">{m.error}</p>
+            <Btn onClick={() => void m.load()}>{t('重试')}</Btn>
+          </>
+        ) : (
+          <SkeletonGrid count={4} variant="row" ariaLabel={t('加载中…')} />
+        )}
+      </Section>
+    )
+  }
   const save = async () => {
     const patch = cloudTranscriptionSavePatch(cloudPending.current, settings, m.lists)
     if (returnToImport && requestedProvider === 'cloud' && !patch?.transcription && settings.transcription?.provider !== 'cloud') return false
@@ -314,6 +345,14 @@ export default function AIModelSettings({ requestedSection, requestedProvider = 
       </>}
     />
   )
+  const primaryConn = mainConnection(settings)
+  const readyConnections = settings.connections.filter(c => connectionReady(c))
+  const focusProviderSearch = () => {
+    setSwitchMenuOpen(false)
+    const input = document.getElementById('ai-provider-search')
+    input?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    input?.focus()
+  }
   const providerCatalogBlock = (
     <ProviderCatalog
       settings={settings}
@@ -321,6 +360,7 @@ export default function AIModelSettings({ requestedSection, requestedProvider = 
       filter={filter}
       moreOpen={moreOpen}
       selectedId={selectedId}
+      primaryConnectionId={primaryConn?.id}
       asrReady={asrReady}
       unsavedConnectionIds={m.unsavedConnectionIds}
       chatgptSubscriptionEnabled={chatgptSubscriptionEnabled}
@@ -328,6 +368,7 @@ export default function AIModelSettings({ requestedSection, requestedProvider = 
       onFilter={setFilter}
       onToggleMore={() => setMoreOpen(open => !open)}
       onOpen={openProvider}
+      onSwitchPrimary={connection => void m.switchPrimaryProvider(connection)}
       onAdd={() => setCustomOpen(true)}
     />
   )
@@ -337,7 +378,6 @@ export default function AIModelSettings({ requestedSection, requestedProvider = 
   const failureHint = invalid?.account ? t('模型连接未通过校验。请到「设置 → 服务商与模型」按提示改密钥或地址后再生成。')
     : invalid ? t('型号 {{model}} 未通过校验，请更换型号或重新测试。', { model: invalid.model }) : t(VISION_HINT_KEY)
   const summary = m.dirty ? undefined : settings.routing_summary
-  const primaryConn = mainConnection(settings)
   const connectedProviderName = resolveConnectedProviderName(summary, primaryConn)
   const visionReady = summary
     ? summary.capabilities.vision.status === 'ready'
@@ -356,13 +396,56 @@ export default function AIModelSettings({ requestedSection, requestedProvider = 
           <span className="ac-overview-mark ac-overview-mark--ok" aria-hidden="true">✓</span>
           {t('settings.overview.connected_provider', { provider: connectedProviderName || t('自定义兼容接口') })}
         </span>
-        <button
-          type="button"
-          className="ac-link-button"
-          onClick={() => document.getElementById('ai-provider-search')?.focus()}
-        >
-          {t('settings.overview.switch_provider')}
-        </button>
+        <div className="ac-provider-switcher" ref={switchMenuRef}>
+          <button
+            type="button"
+            className="ac-link-button ac-provider-switcher-trigger"
+            data-testid="overview-switch-provider-trigger"
+            aria-haspopup="menu"
+            aria-expanded={switchMenuOpen}
+            onClick={() => setSwitchMenuOpen(open => !open)}
+          >
+            {t('settings.overview.switch_provider')}
+            <span className="ac-provider-switcher-caret" aria-hidden="true">▾</span>
+          </button>
+          {switchMenuOpen && (
+            <div className="ac-provider-switcher-menu" role="menu" data-testid="overview-switch-provider-menu">
+              {readyConnections.map(conn => {
+                const isCurrent = primaryConn?.id === conn.id
+                const label = resolveConnectedProviderName(null, conn)
+                return (
+                  <button
+                    key={conn.id}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={isCurrent}
+                    className={`ac-provider-switcher-item${isCurrent ? ' is-current' : ''}`}
+                    data-provider-switch-id={conn.id}
+                    disabled={m.saving || m.testing}
+                    onClick={() => {
+                      setSwitchMenuOpen(false)
+                      if (!isCurrent) void m.switchPrimaryProvider(conn)
+                    }}
+                  >
+                    <span className="ac-provider-switcher-check" aria-hidden="true">{isCurrent ? '✓' : ''}</span>
+                    <span className="ac-provider-switcher-name">{label}</span>
+                    {isCurrent && <span className="ac-provider-switcher-tag">{t('settings.overview.current_provider_badge')}</span>}
+                  </button>
+                )
+              })}
+              {readyConnections.length > 0 && <div className="ac-provider-switcher-sep" role="separator" />}
+              <button
+                type="button"
+                role="menuitem"
+                className="ac-provider-switcher-item ac-provider-switcher-item--add"
+                data-testid="overview-connect-new-provider"
+                onClick={focusProviderSearch}
+              >
+                {t('settings.overview.connect_new_provider')}
+              </button>
+            </div>
+          )}
+        </div>
       </div>
       <ul className="ac-overview-rows">
         <li className="ac-overview-row">
@@ -405,8 +488,16 @@ export default function AIModelSettings({ requestedSection, requestedProvider = 
     {settings.migration_warnings?.includes('preset_catalog_updated') && <p role="alert" className="ac-note">{t('服务商推荐列表已更新。已保存的连接不会改动，新连接会使用新的推荐。')}</p>}
     {settings.migration_warnings?.some(code => ['settings_configuration_invalid', 'analysis_configuration_invalid', 'vision_configuration_invalid', 'transcription_configuration_invalid'].includes(code)) && <p role="alert" className="ac-note">{t('部分 AI 配置无法读取，请重新选择服务并填写密钥。原配置已保留，保存修正时会备份损坏的文件。')}</p>}
     <fieldset className="ac-model-fields" disabled={m.saving || m.testing}>
-      {customSelected ? <CustomGatewayRepair connection={customSelected} m={m} onBack={closeProvider} />
-        : selected ? <ProviderDetail key={selected.id} preset={selected} m={m} asrReady={asrReady} active={active} chatgptSubscriptionEnabled={chatgptSubscriptionEnabled} onBack={closeProvider} onSwitchProvider={setSelectedId} /> : <>
+      {customSelected ? (
+        <div key={`custom-${customSelected.id}`} className="ac-shared-axis--detail">
+          <CustomGatewayRepair connection={customSelected} m={m} onBack={closeProvider} />
+        </div>
+      ) : selected ? (
+        <div key={`detail-${selected.id}`} className="ac-shared-axis--detail">
+          <ProviderDetail key={selected.id} preset={selected} m={m} asrReady={asrReady} active={active} chatgptSubscriptionEnabled={chatgptSubscriptionEnabled} onBack={closeProvider} onSwitchProvider={setSelectedId} />
+        </div>
+      ) : (
+        <div key="provider-grid" className="ac-shared-axis--grid">
         <header className="ac-settings-ai-head">
           <p className="ac-note">{t('settings.providers.subtitle')}</p>
           <Btn variant="text" size="sm" onClick={() => requestClipboardScan()}>{t('settings.key_guide.detect')}</Btn>
@@ -429,7 +520,8 @@ export default function AIModelSettings({ requestedSection, requestedProvider = 
           <Row label={t('最低评分阈值')}><input aria-label={t('最低评分阈值')} className="ac-input" type="number" min={.1} max={1} step={.05} value={settings.min_score_threshold} onChange={e => m.update({ min_score_threshold: Number(e.target.value) })} /></Row>
           <Row label={t('每个合集最多切片')}><input aria-label={t('每个合集最多切片')} className="ac-input" type="number" min={1} max={20} value={settings.max_clips_per_collection} onChange={e => m.update({ max_clips_per_collection: Number(e.target.value) })} /></Row>
         </details>
-      </>}
+        </div>
+      )}
     </fieldset>
     {settings.model_substitutions?.map(item => {
       const role = item.purpose === 'vision' ? 'vision' : 'analysis'
