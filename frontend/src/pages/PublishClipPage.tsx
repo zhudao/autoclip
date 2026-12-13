@@ -2,6 +2,7 @@ import i18n, { t } from '../i18n'
 import { useTranslation } from 'react-i18next'
 import { useCallback, useRef, useState } from 'react'
 import { useLocation, useNavigate, useParams } from 'react-router-dom'
+import { Select } from 'antd'
 import type { PostCopy } from '../features/studio/types'
 import './publish-clip.css'
 import { outputVariantPublishTarget } from '../features/studio/outputVariantPublish'
@@ -13,7 +14,8 @@ import {
   PlatformConnectorsDialog,
   type AuthDialogTarget,
 } from '../publish/PlatformConnectors'
-import { platformLabel, type PublishVisibility } from '../publish/uploadPost'
+import { platformLabel, unsupportedPrivatePlatforms, type PublishVisibility } from '../publish/uploadPost'
+import { validatePublishDraft } from '../publish/publishCapabilities'
 import { PUBLISHABLE_CATALOG, defaultWhen } from '../features/publish/publishHelpers'
 import StudioPublishLink from '../features/publish/StudioPublishLink'
 import { usePublishConnectors } from '../features/publish/usePublishConnectors'
@@ -31,7 +33,7 @@ export default function PublishClipPage() {
   return <PublishClip key={`${projectId}/${clipId}${search}`} projectId={projectId} clipId={clipId} search={search} />
 }
 
-export function PublishClip({ projectId, clipId, search, preparedPost }: { projectId: string; clipId: string; search: string; preparedPost?: PostCopy }) {
+export function PublishClip({ projectId, clipId, search, preparedPost, aspect }: { projectId: string; clipId: string; search: string; preparedPost?: PostCopy; aspect?: string }) {
   const embedded = !!preparedPost
   useTranslation()
   const studioJobId = /^studio-[a-f0-9]{32}$/.test(clipId) ? clipId.slice(7) : null
@@ -102,12 +104,35 @@ export function PublishClip({ projectId, clipId, search, preparedPost }: { proje
     setError,
   })
 
+  const preflight = validatePublishDraft({
+    platforms: connectors.selected,
+    visibility,
+    when,
+    scheduledAt: when === 'later' ? whenValue : null,
+    title,
+    aspect,
+    tiktokConsent,
+    bskyConfigured: connectors.bskyConfigured,
+    zernioPlatforms: connectors.zernioPlatforms,
+    capabilities: connectors.capabilities,
+  })
   const longYoutube = connectors.selected.includes('youtube') && title.trim().length > 100
-  const needsTiktokConsent = connectors.selected.includes('tiktok') && connectors.zernioPlatforms.includes('tiktok')
+  const needsTiktokConsent = preflight.needsTiktokConsent
   const hasPublicOnlySelected = connectors.selected.some((p) =>
     p === 'bluesky'
     || (connectors.zernioPlatforms.includes(p) && p !== 'youtube' && p !== 'tiktok'),
   )
+  const upSelected = connectors.selected.filter(
+    (p) => p !== 'bilibili' && !(p === 'bluesky' && connectors.bskyConfigured) && !connectors.zernioPlatforms.includes(p),
+  )
+  const privateBlocksUnsupported =
+    visibility === 'private'
+    && (connectors.selected.includes('x') || unsupportedPrivatePlatforms(upSelected).length > 0)
+  const hasPreflightAlert =
+    preflight.privacyBlockedPlatforms.length > 0
+    || preflight.scheduleUnsupportedPlatforms.length > 0
+    || preflight.scheduleTooSoonPlatforms.length > 0
+    || preflight.scheduleTooFarPlatforms.length > 0
   const showMedia = !connectors.loading && coverState.targetConfirmed && !!clipId
 
   const loadingState = (connectors.loading || (!embedded && coverState.target === 'checking')) && (
@@ -195,11 +220,16 @@ export function PublishClip({ projectId, clipId, search, preparedPost }: { proje
             )}
             <Row
               label={t('可见范围')}
-              hint={hasPublicOnlySelected ? t('publish.connectors.public_only_hint') : t('默认先发到自己看得到的地方。公开会直接出现在账号上。')}
+              hint={privateBlocksUnsupported ? t('publish.private_x_blocked') : (hasPublicOnlySelected ? t('publish.connectors.public_only_hint') : t('默认先发到自己看得到的地方。公开会直接出现在账号上。'))}
             >
               <Segmented size="sm" ariaLabel={t('可见范围')} value={visibility} onChange={setVisibility}
                 options={[{ value: 'private', label: t('仅自己') }, { value: 'public', label: t('公开') }]} />
             </Row>
+            {privateBlocksUnsupported && (
+              <p role="alert" style={{ marginTop: 8, color: 'var(--ac-error)', fontSize: 13 }}>
+                {t('publish.private_x_blocked')}
+              </p>
+            )}
             {needsTiktokConsent && (
               <label className="studio-branding-option" style={{ marginTop: 8 }}>
                 <input
@@ -213,18 +243,18 @@ export function PublishClip({ projectId, clipId, search, preparedPost }: { proje
             )}
             {connectors.selected.includes('bilibili') && (
               <Row label={t('视频分区')} hint={t('publish.bili.partition_hint')}>
-                <select
-                  className="ac-input"
+                <Select
+                  className="ac-cal-select"
+                  popupClassName="ac-cal-select-popup"
+                  popupMatchSelectWidth={false}
                   style={{ width: 220 }}
                   aria-label={t('视频分区')}
                   value={connectors.biliTid}
                   disabled={execution.busy}
-                  onChange={(e) => connectors.setBiliTid(Number(e.target.value) || 21)}
-                >
-                  {connectors.biliPartitions.map((item) => (
-                    <option key={item.tid} value={item.tid}>{item.name}</option>
-                  ))}
-                </select>
+                  suffixIcon={<Icon.ChevronDown size={14} />}
+                  onChange={(val) => connectors.setBiliTid(Number(val) || 21)}
+                  options={connectors.biliPartitions.map((item) => ({ value: item.tid, label: item.name }))}
+                />
               </Row>
             )}
             {!embedded && (
@@ -275,12 +305,71 @@ export function PublishClip({ projectId, clipId, search, preparedPost }: { proje
           {t('成片跟着账号走：有竖屏账号就渲成 9:16，只发 B 站时按横屏，只有横屏海外账号时按原画。')}
         </p>
       )}
+      {connectors.ready && hasPreflightAlert && (
+        <div className="publish-preflight-alert" role="alert">
+          {preflight.privacyBlockedPlatforms.length > 0 && (
+            <div className="publish-preflight-item">
+              <p>
+                {t('publish.composer.private_blocked', {
+                  platforms: preflight.privacyBlockedPlatforms.map(platformLabel).join(' · '),
+                })}
+              </p>
+              <div className="publish-preflight-actions">
+                <Btn
+                  size="sm"
+                  disabled={execution.busy}
+                  onClick={() => connectors.removePlatforms(preflight.privacyBlockedPlatforms)}
+                >
+                  {t('publish.composer.remove_unsupported')}
+                </Btn>
+                <Btn
+                  size="sm"
+                  variant="cta"
+                  disabled={execution.busy}
+                  onClick={() => setVisibility('public')}
+                >
+                  {t('publish.composer.switch_public')}
+                </Btn>
+              </div>
+            </div>
+          )}
+          {preflight.scheduleUnsupportedPlatforms.length > 0 && (
+            <div className="publish-preflight-item">
+              <p>
+                {t('publish.composer.schedule_unsupported', {
+                  platforms: preflight.scheduleUnsupportedPlatforms.map(platformLabel).join(' · '),
+                })}
+              </p>
+            </div>
+          )}
+          {preflight.scheduleTooSoonPlatforms.length > 0 && (
+            <div className="publish-preflight-item">
+              <p>
+                {t('publish.composer.schedule_too_soon', {
+                  platforms: preflight.scheduleTooSoonPlatforms.map((item) => platformLabel(item.platform)).join(' · '),
+                })}
+              </p>
+            </div>
+          )}
+          {preflight.scheduleTooFarPlatforms.length > 0 && (
+            <div className="publish-preflight-item">
+              <p>
+                {t('publish.composer.schedule_too_far', {
+                  platforms: preflight.scheduleTooFarPlatforms.map((item) => platformLabel(item.platform)).join(' · '),
+                })}
+              </p>
+            </div>
+          )}
+        </div>
+      )}
       <PublishStatusSection
         ready={connectors.ready}
         busy={execution.busy}
         savingFile={execution.savingFile}
         targetConfirmed={coverState.targetConfirmed}
         selectedCount={connectors.selected.length}
+        submitBlocked={privateBlocksUnsupported}
+        preflightBlocked={!preflight.ok}
         when={when}
         phase={execution.phase}
         percent={execution.percent}
@@ -292,6 +381,7 @@ export function PublishClip({ projectId, clipId, search, preparedPost }: { proje
         onPublish={() => void execution.publish()}
         onRetryPending={() => void execution.checkPendingStatus()}
         onViewHistory={() => navigate(`/project/${projectId}/publish`)}
+        onViewCalendar={() => navigate(`/calendar?project_id=${encodeURIComponent(projectId)}`)}
       />
       <PlatformAuthDialog
         open={authDialogTarget !== null}
