@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { platformLabel } from '../../publish/uploadPost'
 import type { UnifiedPublishRecord } from '../../publish/publishRecordsApi'
+import { studioApi } from '../studio/api'
 import { openExternalLink } from '../../utils/externalLinks'
 
 interface PublishDetailDrawerProps {
@@ -10,6 +11,7 @@ interface PublishDetailDrawerProps {
   onRetryPlatforms: (record: UnifiedPublishRecord, platforms?: string[]) => Promise<void>
   onCancelRecord: (record: UnifiedPublishRecord) => Promise<void>
   onOpenProject: (projectId: string) => void
+  onOpenReauth?: () => void
 }
 
 function statusLabelKey(status: string): string {
@@ -36,6 +38,7 @@ export default function PublishDetailDrawer({
   onRetryPlatforms,
   onCancelRecord,
   onOpenProject,
+  onOpenReauth,
 }: PublishDetailDrawerProps) {
   const { t } = useTranslation()
   const [busyKey, setBusyKey] = useState<string | null>(null)
@@ -43,9 +46,19 @@ export default function PublishDetailDrawer({
   const failedPlatforms = record.results
     .filter((r) => r.status === 'failed')
     .map((r) => r.platform)
+  const needsReauth = record.results.some((r) =>
+    r.status === 'failed'
+    && /token|expired|unauthoriz|auth|reconnect|授权|过期|重新连接|失效/i.test(String(r.error || '')),
+  )
   const canRetryAllFailed =
     failedPlatforms.length > 0 || record.status === 'failed' || record.status === 'interrupted'
   const canCancel = record.status === 'scheduled'
+  const canDelete =
+    record.status === 'failed'
+    || record.status === 'partial'
+    || record.status === 'partial_failed'
+    || record.status === 'interrupted'
+    || record.status === 'cancelled'
 
   const runAction = async (key: string, fn: () => Promise<void>) => {
     setBusyKey(key)
@@ -72,6 +85,19 @@ export default function PublishDetailDrawer({
           {t('publish.calendar.close')}
         </button>
       </div>
+
+      {record.output_variant_id && (
+        <div className="ac-drawer-thumb">
+          <img
+            src={studioApi.variantCover(record.project_id, record.output_variant_id)}
+            alt=""
+            onError={(e) => {
+              const box = e.currentTarget.parentElement
+              if (box) box.style.display = 'none'
+            }}
+          />
+        </div>
+      )}
 
       <h2 className="ac-drawer-title">{record.title || record.clip_id}</h2>
 
@@ -137,6 +163,16 @@ export default function PublishDetailDrawer({
       </div>
 
       <div className="ac-drawer-foot">
+        {needsReauth && onOpenReauth && (
+          <button
+            type="button"
+            className="ac-pr-btn"
+            disabled={busyKey !== null}
+            onClick={onOpenReauth}
+          >
+            {t('publish.calendar.reauth_btn')}
+          </button>
+        )}
         {canRetryAllFailed && (
           <button
             type="button"
@@ -151,14 +187,18 @@ export default function PublishDetailDrawer({
             {busyKey === 'retry:failed' ? t('处理中') : t('publish.calendar.retry_failed')}
           </button>
         )}
-        {canCancel && (
+        {(canCancel || canDelete) && (
           <button
             type="button"
             className="ac-btn-danger-ghost"
             disabled={busyKey !== null}
             onClick={() => void runAction('cancel', () => onCancelRecord(record))}
           >
-            {busyKey === 'cancel' ? t('处理中') : t('publish.calendar.cancel_schedule')}
+            {busyKey === 'cancel'
+              ? t('处理中')
+              : canCancel
+                ? t('publish.calendar.cancel_schedule')
+                : t('publish.calendar.delete_record')}
           </button>
         )}
         <button

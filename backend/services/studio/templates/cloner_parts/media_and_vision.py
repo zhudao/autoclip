@@ -213,6 +213,7 @@ def _safe_validate_blueprint(raw: dict[str, Any] | None):
 def infer_blueprint(
     *,
     frames: list[Path],
+    reference_video: Path | None = None,
     prompt_hint: str = '',
     depth_mode: Literal['auto', 'on', 'off'] = 'auto',
     vision_caller: Callable[..., dict] | None = None,
@@ -240,17 +241,52 @@ def infer_blueprint(
         res = caller(content)
         if isinstance(res, dict):
             raw = res
+    except UserFacingError:
+        raise
     except Exception as exc:
-        cl.logger.warning('Style cloner vision_call failed, falling back to heuristic blueprint: %s', exc)
-        if not frames and not prompt_hint.strip():
-            raise UserFacingError('模型调用失败，请检查 AI 模型配置后重试') from exc
+        cl.logger.warning('Style cloner vision_call failed: %s', exc)
+        raise UserFacingError('风格分析模型调用失败，请检查 AI 模型配置后重试') from exc
 
+    from .font_fit import match_letters
+
+    raw = dict(raw)
+    samples = raw.pop('letter_samples', [])
+    raw.pop('matched_face', None)
+    raw.pop('matched_frames', None)
+    raw.pop('angle_pattern', None)
+    if isinstance(samples, list):
+        raw['angle_pattern'] = [
+            round(e['angle'])
+            for e in samples[:6]
+            if isinstance(e, dict) and isinstance(e.get('angle'), (int, float)) and -10 <= e['angle'] <= 10
+        ]
+    raw.pop('fit_error', None)
     bp = cl._safe_validate_blueprint(raw)
+    if frames:
+        from .geometry import calibrate_caption, calibrate_colors
+
+        bp = calibrate_colors(bp, frames, samples)
+        if 'caption_px' in raw:
+            bp = calibrate_caption(bp, frames)
+        bp = match_letters(bp, frames, samples)
+    spec = bp.resolved_caption_spec()
+    if reference_video and frames:
+        from .reference_motion import analyze
+        curve = analyze(reference_video, frames, samples, bp)
+        if curve:
+            spec = spec.model_copy(update={'motion': spec.motion.model_copy(update={'curve': curve})})
+    bp = bp.model_copy(update={'caption_spec': spec})
     if depth_mode == 'on':
         bp = bp.model_copy(update={'depth_enabled': True})
     elif depth_mode == 'off':
         bp = bp.model_copy(update={'depth_enabled': False})
     return bp
+
+
+def _merge_blueprint_delta(current, delta: dict[str, Any]):
+    from .style_document import StyleDocument
+
+    return StyleDocument.from_blueprint(current).apply(delta).blueprint()
 
 
 def refine_blueprint_with_instruction(
@@ -270,16 +306,17 @@ def refine_blueprint_with_instruction(
         caller = vision_call
 
     prompt = (
-        f'{cl._BLUEPRINT_PROMPT}\n\n'
+        'Edit the current style. Return only changed fields, using caption_spec for captions. '
+        'Use backdrop.mode none to remove a box, follow_accent true to link its color. '
+        'Preserve all unrelated fields.\n'
         f'Current blueprint JSON:\n{current.model_dump_json()}\n\n'
         f'User refinement request: {text}\n'
-        'Return the updated full JSON object only.'
+        'Return a partial JSON object only.'
     )
     try:
         res = caller([{'type': 'text', 'text': prompt}])
         if isinstance(res, dict) and res:
-            merged = {**current.model_dump(), **res}
-            return cl.StyleBlueprint.model_validate(merged).normalized()
+            return _merge_blueprint_delta(current, res)
     except Exception as exc:
         cl.logger.warning('Style refinement LLM failed, applying local heuristic fallback: %s', exc)
 
@@ -305,4 +342,4 @@ def refine_blueprint_with_instruction(
         upd['depth_enabled'] = not any(k in low for k in ('关', '取消', '不要', 'disable', 'off'))
     if any(k in low for k in ('颗粒', 'grain')):
         upd['grain_enabled'] = not any(k in low for k in ('关', '取消', '不要', 'disable', 'off'))
-    return current.model_copy(update=upd).normalized()
+    return _merge_blueprint_delta(current, upd) if upd else current
