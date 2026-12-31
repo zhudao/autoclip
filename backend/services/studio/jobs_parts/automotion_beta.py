@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import re
 import shutil
 import tempfile
@@ -867,28 +868,68 @@ def _settle_automotion_beta(
         _emit_beta_event("automotion_beta_finished", settled_event)
 
 
+def _shot_states_match_scene(shot_states: Any, duration: float) -> bool:
+    """Return True iff `shot_states` is non-empty, monotonic, and matches `duration`."""
+    if not isinstance(shot_states, list) or not shot_states or duration <= 0:
+        return False
+    last = 0.0
+    for row in shot_states:
+        if not isinstance(row, dict):
+            return False
+        try:
+            lo = float(row["shot_start"])
+            hi = float(row["shot_end"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        if not (math.isfinite(lo) and math.isfinite(hi)):
+            return False
+        if lo < last - 1e-6 or hi <= lo or hi > duration + 1e-3:
+            return False
+        last = hi
+    return True
+
+
 def _ensure_scene_shot_states(video: Path, draft: Draft, *, width: int, height: int, cues: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-    """Ensure every scene carries real `ShotFramingState` + `ProtectedRegion` (including landscape)."""
+    """Ensure every scene carries valid `ShotFramingState` + `ProtectedRegion` matching its duration."""
     scene_dicts = [s.model_dump() for s in draft.scenes]
-    if all(bool(s.get("shot_states")) for s in scene_dicts):
+    valid_flags = [
+        _shot_states_match_scene(s.get("shot_states"), max(0.0, float(s["end"]) - float(s["start"])))
+        for s in scene_dicts
+    ]
+    if all(valid_flags):
         return scene_dicts
+
+    # Discard any stale/mismatched shot_states so ink_context never crashes on state_clock
+    # and framing.auto_frame recomputes fresh states for the edited scene bounds.
+    clean_scene_dicts: list[dict[str, Any]] = []
+    clean_scenes = []
+    for idx, (s_dict, s_model) in enumerate(zip(scene_dicts, draft.scenes)):
+        if valid_flags[idx]:
+            clean_scene_dicts.append(s_dict)
+            clean_scenes.append(s_model)
+        else:
+            d_copy = dict(s_dict)
+            d_copy["shot_states"] = None
+            clean_scene_dicts.append(d_copy)
+            clean_scenes.append(s_model.model_copy(update={"shot_states": None}))
 
     from backend.services.publish_export import _probe
     from backend.services.studio import framing
 
     if not framing.is_installed():
-        return scene_dicts
+        return clean_scene_dicts
     info = _probe(video)
     source_w = int(info.get("width") or 0)
     source_h = int(info.get("height") or 0)
     if source_w <= 0 or source_h <= 0:
-        return scene_dicts
+        return clean_scene_dicts
 
+    draft_for_framing = draft.model_copy(update={"scenes": clean_scenes})
     try:
-        scans = framing.scan_speakers(video, draft.scenes)
+        scans = framing.scan_speakers(video, draft_for_framing.scenes)
         framed = framing.auto_frame(
             video,
-            draft,
+            draft_for_framing,
             source_w,
             source_h,
             window=(width, height),
@@ -903,15 +944,16 @@ def _ensure_scene_shot_states(video: Path, draft: Draft, *, width: int, height: 
         raise
     except Exception as error:  # noqa: BLE001 - unknown shots safely stay live
         logger.warning("AutoMotion Beta shot solver failed (%s); preserving live on unknown shots", type(error).__name__)
-        return scene_dicts
+        return clean_scene_dicts
 
     by_id = {row["id"]: row for row in (framed.get("scenes") or []) if isinstance(row, dict) and "id" in row}
     enriched: list[dict[str, Any]] = []
-    for scene in scene_dicts:
+    for scene in clean_scene_dicts:
         solved = by_id.get(scene["id"])
         if solved is not None:
             merged = dict(scene)
-            if not merged.get("shot_states") and solved.get("shot_states"):
+            duration = max(0.0, float(merged["end"]) - float(merged["start"]))
+            if not merged.get("shot_states") and _shot_states_match_scene(solved.get("shot_states"), duration):
                 merged["shot_states"] = solved["shot_states"]
             if solved.get("has_demo_slide"):
                 merged["has_demo_slide"] = True
@@ -929,7 +971,7 @@ def _extract_source_cues(project_id: str, draft: Draft) -> list[dict[str, Any]]:
             text = str(getattr(cue, "text", "") or "").strip()
             start = float(getattr(cue, "start", 0.0))
             end = float(getattr(cue, "end", 0.0))
-            if text and end > start:
+            if text and end > start and any(start < scene.end and end > scene.start for scene in draft.scenes):
                 cues.append({"start": start, "end": end, "text": text})
     if cues:
         cues.sort(key=lambda r: (r["start"], r["end"]))
@@ -937,16 +979,34 @@ def _extract_source_cues(project_id: str, draft: Draft) -> list[dict[str, Any]]:
 
     from backend.pipeline.quality import to_seconds
     from backend.services.publish_export import _load_srt_entries
+    from backend.services.studio.speech_unit import trim_cue_to_window
 
     entries = _load_srt_entries(project_id)
     for entry in entries or []:
-        start = float(to_seconds(entry["start_time"]))
-        end = float(to_seconds(entry["end_time"]))
+        try:
+            start = float(to_seconds(entry["start_time"]))
+            end = float(to_seconds(entry["end_time"]))
+        except (ValueError, TypeError, KeyError):
+            continue
         text = str(entry.get("text") or "").strip()
         if not text or end <= start:
             continue
-        if any(start < scene.end and end > scene.start for scene in draft.scenes):
-            cues.append({"start": start, "end": end, "text": text})
+        words = entry.get("words") if isinstance(entry.get("words"), (list, tuple)) else None
+        for scene in draft.scenes:
+            if start >= scene.end or end <= scene.start:
+                continue
+            clipped_start = max(start, scene.start)
+            clipped_end = min(end, scene.end)
+            if clipped_end <= clipped_start:
+                continue
+            cue_text = text
+            if start < scene.start or end > scene.end:
+                cue_text = trim_cue_to_window(
+                    text, start, end, scene.start, scene.end, words=words
+                )
+                if not cue_text:
+                    continue
+            cues.append({"start": clipped_start, "end": clipped_end, "text": cue_text})
     cues.sort(key=lambda r: (r["start"], r["end"]))
     return cues
 
@@ -1466,7 +1526,10 @@ def _run_automotion_beta_job(
         if not _is_packaging_runtime_ready():
             _finish("fallback", "missing_packaging_runtime")
             return
-        if any(not bool(s.shot_states) for s in draft.scenes) and not _is_framing_runtime_ready():
+        if any(
+            not _shot_states_match_scene(s.shot_states, max(0.0, float(s.end) - float(s.start)))
+            for s in draft.scenes
+        ) and not _is_framing_runtime_ready():
             _finish("fallback", "missing_framing_runtime")
             return
 
@@ -1651,12 +1714,21 @@ def _run_automotion_beta_job(
                         caption_safe_rect=caption_safe_rect,
                         folder=scratch_dir / "caption_windows",
                     )
+                except (
+                    project_cancellation.JobStopped,
+                    project_cancellation.ProjectDeleted,
+                    project_cancellation.ServiceRestarted,
+                ):
+                    raise
                 except Exception as ov_err:  # noqa: BLE001
+                    err_msg = str(ov_err).strip()
+                    err_summary = f"{type(ov_err).__name__}: {err_msg[:180]}" if err_msg else type(ov_err).__name__
+                    logger.warning("AutoMotion caption window overlay capture failed (%s)", err_summary)
                     stage_timings_ms["render_ms"] = max(0, int((time.monotonic() - render_started) * 1000))
                     export_receipt = {
                         "status": "overlay_failed",
                         "applied": False,
-                        "error_detail": type(ov_err).__name__,
+                        "error_detail": err_summary,
                     }
                     _finish("fallback", "overlay_capture_failed")
                     return
@@ -2446,3 +2518,63 @@ def _run_progressive_automotion_batch(
     finally:
         # Run outside project_cancellation.bind(project_id) so a user stop never blocks pending cleanup.
         _clear_automotion_auto_pending(project_id, remove_ids=tuple(variant_ids))
+
+
+def _project_has_active_automotion(data: dict[str, Any], instance_id: str) -> bool:
+    """Return True if progressive or active AutoMotion Beta work is still pending/running."""
+    gen = data.get("generation")
+    if isinstance(gen, dict):
+        gen_inst = gen.get("automotion_auto_instance")
+        same_instance = not gen_inst or gen_inst == instance_id
+        if same_instance and (
+            bool(gen.get("automotion_auto_pending"))
+            or bool(gen.get("automotion_auto_pending_ids"))
+        ):
+            return True
+    for variant in data.get("output_variants") or []:
+        if not isinstance(variant, dict):
+            continue
+        am = variant.get("automotion_beta")
+        if (
+            isinstance(am, dict)
+            and am.get("status") == "running"
+            and not _is_zombie_running_state(am, instance_id)
+        ):
+            return True
+    return False
+
+
+def wait_for_project_automotion(
+    project_id: str,
+    timeout_sec: float = 180.0,
+    *,
+    poll_interval: float = 0.25,
+) -> bool:
+    """Block until progressive/running AutoMotion tasks for `project_id` settle.
+
+    Returns immediately (0ms) when no AutoMotion work is pending or running for
+    the project. Used by one-shot CLI entrypoints (e.g. `cmd_produce`) so the
+    Python interpreter does not begin shutting down while background
+    `automotion_auto_executor` Playwright/asyncio tasks are still in flight.
+    Returns True if all tasks settled (or project is absent), False on timeout.
+    """
+    _j = jobs_facade()
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+    interval = max(0.02, float(poll_interval))
+    while True:
+        try:
+            data = _j.store.read(project_id)
+        except FileNotFoundError:
+            return True
+        except Exception:  # noqa: BLE001 - retry transient read errors until deadline
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return False
+            time.sleep(min(interval, remaining))
+            continue
+        if not isinstance(data, dict) or not _project_has_active_automotion(data, _j.store.INSTANCE):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return False
+        time.sleep(min(interval, remaining))
